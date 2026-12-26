@@ -70,9 +70,9 @@ impl RootDirectory {
         self.mounts.iter().any(|mp| mp.path == path)
     }
 
-    fn lookup_mounted_fs<F, T>(&self, path: &str, f: F) -> AxResult<T>
+    fn lookup_mounted_fs<'a, F, T>(&self, path: &'a str, f: F) -> AxResult<T>
     where
-        F: FnOnce(Arc<dyn VfsOps>, &str) -> AxResult<T>,
+        F: FnOnce(Arc<dyn VfsOps>, &'a str) -> AxResult<T>,
     {
         debug!("lookup at root: {}", path);
         let path = path.trim_matches('/');
@@ -133,13 +133,19 @@ impl VfsNodeOps for RootDirectory {
     }
 
     fn rename(&self, src_path: &str, dst_path: &str) -> VfsResult {
-        self.lookup_mounted_fs(src_path, |fs, rest_path| {
-            if rest_path.is_empty() {
-                ax_err!(PermissionDenied) // cannot rename mount points
+        let (fs, src_rest) =
+            self.lookup_mounted_fs(src_path, |fs, rest_path| Ok((fs, rest_path)))?;
+        if src_rest.is_empty() {
+            ax_err!(PermissionDenied) // cannot rename mount points
+        } else {
+            let (dst_fs, dst_rest) =
+                self.lookup_mounted_fs(dst_path, |fs, rest_path| Ok((fs, rest_path)))?;
+            if Arc::ptr_eq(&fs, &dst_fs) {
+                fs.root_dir().rename(src_rest, dst_rest)
             } else {
-                fs.root_dir().rename(rest_path, dst_path)
+                ax_err!(InvalidInput, "cannot rename across filesystems")
             }
-        })
+        }
     }
 }
 

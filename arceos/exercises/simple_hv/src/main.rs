@@ -25,7 +25,7 @@ use vcpu::_run_guest;
 use sbi::SbiMessage;
 use loader::load_vm_image;
 use axhal::mem::PhysAddr;
-use crate::regs::GprIndex::{A0, A1};
+use crate::regs::GprIndex::{self, A0, A1};
 
 const VM_ENTRY: usize = 0x8020_0000;
 
@@ -50,10 +50,10 @@ fn main() {
     prepare_vm_pgtable(ept_root);
 
     // Kick off vm and wait for it to exit.
-    while !run_guest(&mut ctx) {
+    while !run_guest(&mut ctx, &uspace) {
     }
 
-    panic!("Hypervisor ok!");
+    ax_println!("Hypervisor ok!");
 }
 
 fn prepare_vm_pgtable(ept_root: PhysAddr) {
@@ -67,16 +67,16 @@ fn prepare_vm_pgtable(ept_root: PhysAddr) {
     }
 }
 
-fn run_guest(ctx: &mut VmCpuRegisters) -> bool {
+fn run_guest(ctx: &mut VmCpuRegisters, uspace: &axmm::AddrSpace) -> bool {
     unsafe {
         _run_guest(ctx);
     }
 
-    vmexit_handler(ctx)
+    vmexit_handler(ctx, uspace)
 }
 
 #[allow(unreachable_code)]
-fn vmexit_handler(ctx: &mut VmCpuRegisters) -> bool {
+fn vmexit_handler(ctx: &mut VmCpuRegisters, uspace: &axmm::AddrSpace) -> bool {
     use scause::{Exception, Trap};
 
     let scause = scause::read();
@@ -102,6 +102,9 @@ fn vmexit_handler(ctx: &mut VmCpuRegisters) -> bool {
             }
         },
         Trap::Exception(Exception::IllegalInstruction) => {
+            if emulate_mhartid(ctx, uspace) {
+                return false;
+            }
             panic!("Bad instruction: {:#x} sepc: {:#x}",
                 stval::read(),
                 ctx.guest_regs.sepc
@@ -123,6 +126,37 @@ fn vmexit_handler(ctx: &mut VmCpuRegisters) -> bool {
         }
     }
     false
+}
+
+const GUEST_HART_ID: usize = 0x1234;
+
+fn emulate_mhartid(ctx: &mut VmCpuRegisters, uspace: &axmm::AddrSpace) -> bool {
+    const CSR_MHARTID: u32 = 0xf14;
+    const OPCODE_SYSTEM: u32 = 0x73;
+    const FUNCT3_CSRRS: u32 = 2;
+
+    let pc = ctx.guest_regs.sepc;
+    let mut raw = [0u8; 4];
+    if uspace.read(pc.into(), &mut raw).is_err() {
+        return false;
+    }
+    let inst = u32::from_le_bytes(raw);
+    let opcode = inst & 0x7f;
+    let rd = (inst >> 7) & 0x1f;
+    let funct3 = (inst >> 12) & 0x7;
+    let rs1 = (inst >> 15) & 0x1f;
+    let csr = (inst >> 20) & 0xfff;
+
+    // Only handle the `csrr rd, mhartid` form (CSRRS with rs1 = x0).
+    if opcode != OPCODE_SYSTEM || funct3 != FUNCT3_CSRRS || csr != CSR_MHARTID || rs1 != 0 {
+        return false;
+    }
+
+    if let Some(idx) = GprIndex::from_raw(rd) {
+        ctx.guest_regs.gprs.set_reg(idx, GUEST_HART_ID);
+    }
+    ctx.guest_regs.sepc = pc + 4;
+    true
 }
 
 fn prepare_guest_context(ctx: &mut VmCpuRegisters) {
